@@ -428,3 +428,70 @@ def test_extract_images_xls_rejects_spurious_bmp(
     images = list(excel_tool._extract_images_xls(str(spurious_file)))
     assert len(images) == 0
 
+
+def test_extract_text_xls_survives_unknown_funcid_defined_name_assertion(
+    excel_tool: ExcelExtractorTool, tmp_path: Path
+) -> None:
+    import struct
+    import xlrd
+
+    def rec(code: int, payload: bytes) -> bytes:
+        return struct.pack("<HH", code, len(payload)) + payload
+
+    # Minimal BIFF8 workbook with:
+    # - NAME #1 using tInt(1) + tFunc(186) (unknown FuncID -> leaves xlrd stack len > 1)
+    # - NAME #2 referencing NAME #1 via tName -> triggers xlrd AssertionError in names_epilogue
+    bof_globals = rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0005, 0, 0, 0, 0))
+    codepage = rec(0x0042, struct.pack("<H", 1200))
+
+    formula1 = b"\x1e\x01\x00\x21\xba\x00"
+    name1 = rec(
+        0x0018,
+        struct.pack("<HBBHHHBBBB", 0, 0, 2, len(formula1), 0, 0, 0, 0, 0, 0)
+        + b"\x00N1"
+        + formula1,
+    )
+    formula2 = b"\x23\x01\x00\x00\x00"
+    name2 = rec(
+        0x0018,
+        struct.pack("<HBBHHHBBBB", 0, 0, 2, len(formula2), 0, 0, 0, 0, 0, 0)
+        + b"\x00N2"
+        + formula2,
+    )
+    eof = rec(0x000A, b"")
+
+    boundsheet_prefix = struct.pack("<HB", 0, 6) + b"\x00Sheet1"
+    globals_before_bs = bof_globals + codepage + name1 + name2
+    sheet_offset = len(globals_before_bs) + 4 + 4 + len(boundsheet_prefix) + len(eof)
+    boundsheet = rec(0x0085, struct.pack("<I", sheet_offset) + boundsheet_prefix)
+
+    bof_sheet = rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0010, 0, 0, 0, 0))
+    label_cell = rec(0x0204, struct.pack("<HHHHB", 0, 0, 0, 5, 0) + b"Hello")
+    xls_path = tmp_path / "unknown_funcid_name.xls"
+    xls_path.write_bytes(
+        globals_before_bs + boundsheet + eof + bof_sheet + label_cell + eof
+    )
+
+    with pytest.raises(AssertionError):
+        xlrd.open_workbook(str(xls_path), formatting_info=False)
+
+    extracted = excel_tool._extract_text_xls(str(xls_path))
+    assert extracted == "# Sheet: Sheet1\nRow 1: Hello"
+
+
+def test_invoke_includes_exception_type_when_message_is_empty(
+    excel_tool: ExcelExtractorTool,
+    excel_file_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_file = excel_file_factory("sample.xlsx", lambda r: f"row-{r}", rows=1)
+
+    def _boom(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError()
+
+    monkeypatch.setattr(excel_tool, "_extract_text_xlsx", _boom)
+
+    with pytest.raises(Exception, match="Error extracting from Excel workbook: AssertionError"):
+        list(excel_tool._invoke({"excel_content": fake_file}))
+
+

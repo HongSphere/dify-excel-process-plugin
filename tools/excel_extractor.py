@@ -11,6 +11,9 @@ import struct
 
 import olefile
 import xlrd
+from xlrd import biffh as xlrd_biffh
+from xlrd import book as xlrd_book
+from xlrd import formula as xlrd_formula
 from openpyxl import load_workbook
 
 from dify_plugin.entities.tool import ToolInvokeMessage
@@ -150,7 +153,8 @@ class ExcelExtractorTool(Tool):
         except ValueError as exc:
             raise ValueError(f"Invalid value encountered: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - surface friendly error
-            raise Exception(f"Error extracting from Excel workbook: {exc}") from exc
+            detail = str(exc) or type(exc).__name__
+            raise Exception(f"Error extracting from Excel workbook: {detail}") from exc
 
     def _extract_text_xlsx(
         self,
@@ -184,7 +188,7 @@ class ExcelExtractorTool(Tool):
         max_rows: Optional[int] = None,
         max_columns: Optional[int] = None,
     ) -> str:
-        workbook = xlrd.open_workbook(file_path, formatting_info=False)
+        workbook = self._open_xls_workbook(file_path)
         lines: list[str] = []
         for sheet_name in workbook.sheet_names():
             sheet = workbook.sheet_by_name(sheet_name)
@@ -204,6 +208,49 @@ class ExcelExtractorTool(Tool):
                 lines.append("No textual content in this sheet.")
             lines.append("")
         return "\n".join(lines).strip()
+
+    def _open_xls_workbook(self, file_path: str) -> xlrd_book.Book:
+        try:
+            return xlrd.open_workbook(file_path, formatting_info=False)
+        except (AssertionError, IndexError, KeyError, xlrd_formula.FormulaError):
+            return self._open_xls_workbook_without_names(file_path)
+
+    def _open_xls_workbook_without_names(self, file_path: str) -> xlrd_book.Book:
+        """Open a legacy .xls workbook while skipping defined-name formula evaluation.
+
+        xlrd can crash in ``names_epilogue`` (e.g. ``AssertionError`` when a defined
+        name uses an unknown Excel/WPS function ID and is referenced by another name).
+        Defined-name formulas are not needed to read cached worksheet cell values.
+        """
+
+        class _SafeNamesBook(xlrd_book.Book):
+            def names_epilogue(self) -> None:
+                self.name_and_scope_map = {}
+                self.name_map = {}
+
+        bk = _SafeNamesBook()
+        try:
+            bk.biff2_8_load(filename=file_path, formatting_info=False)
+            biff_version = bk.getbof(xlrd_biffh.XL_WORKBOOK_GLOBALS)
+            if not biff_version:
+                raise xlrd.XLRDError("Can't determine file's BIFF version")
+            if biff_version not in xlrd_book.SUPPORTED_VERSIONS:
+                raise xlrd.XLRDError(
+                    f"BIFF version {xlrd_biffh.biff_text_from_num[biff_version]} is not supported"
+                )
+            bk.biff_version = biff_version
+            if biff_version <= 40:
+                bk.fake_globals_get_sheet()
+            elif biff_version == 45:
+                bk.parse_globals()
+            else:
+                bk.parse_globals()
+                bk._sheet_list = [None for _ in bk._sheet_names]
+                bk.get_sheets()
+            bk.nsheets = len(bk._sheet_list)
+        finally:
+            bk.release_resources()
+        return bk
 
     def _parse_positive_int(self, raw: Any) -> Optional[int]:
         """Parse an optional positive-int tool parameter.
